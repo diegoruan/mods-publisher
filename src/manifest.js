@@ -1,6 +1,57 @@
+const { local } = require("./config");
+
+function normalizePath(filePath) {
+  return filePath.replace(/\\/g, "/");
+}
+
+// ========================
+// IGNORE ENGINE (usa config diretamente)
+// ========================
+
+function shouldIgnore(filePath) {
+  const ignorePatterns = local.uploadExcludeFiles || [];
+  const normalized = normalizePath(filePath);
+
+  return ignorePatterns.some((pattern) => {
+    if (!pattern) return false;
+
+    const p = normalizePath(pattern);
+
+    // pasta
+    if (p.endsWith("/")) {
+      return normalized.startsWith(p);
+    }
+
+    // pasta/*
+    if (p.endsWith("/*")) {
+      const base = p.slice(0, -2);
+      return normalized.startsWith(base + "/");
+    }
+
+    // *.ext
+    if (p.startsWith("*.")) {
+      const ext = p.slice(1);
+      return normalized.endsWith(ext);
+    }
+
+    // fallback
+    return normalized.includes(p);
+  });
+}
+
+// ========================
+// CREATE MANIFEST
+// ========================
+
 function createManifest(files) {
   const manifestFiles = files
-    .map(({ path, size, md5, modifiedAt }) => ({ path, size, md5, modifiedAt }))
+    .filter((f) => !shouldIgnore(f.path))
+    .map(({ path, size, md5, modifiedAt }) => ({
+      path: normalizePath(path),
+      size,
+      md5,
+      modifiedAt,
+    }))
     .sort((a, b) => a.path.localeCompare(b.path));
 
   return {
@@ -9,6 +60,10 @@ function createManifest(files) {
     files: manifestFiles,
   };
 }
+
+// ========================
+// PARSE
+// ========================
 
 function parseManifest(rawManifest) {
   if (!rawManifest) {
@@ -26,48 +81,83 @@ function parseManifest(rawManifest) {
   return rawManifest;
 }
 
+// ========================
+// INDEX
+// ========================
+
 function indexManifest(manifest) {
-  return new Map((manifest.files || []).map((file) => [file.path, file]));
+  return new Map((manifest.files || []).map((f) => [f.path, f]));
 }
+
+// ========================
+// DIFF LOCAL → REMOTE
+// ========================
 
 function diffManifests(localFiles, remoteManifest) {
   const remoteFiles = indexManifest(remoteManifest);
-  const localPaths = new Set(localFiles.map((file) => file.path));
 
-  const changed = localFiles.filter((file) => {
+  const filteredLocal = localFiles.filter((f) => !shouldIgnore(f.path));
+
+  const localPaths = new Set(filteredLocal.map((f) => f.path));
+
+  const changed = filteredLocal.filter((file) => {
     const remoteFile = remoteFiles.get(file.path);
-    return !remoteFile || remoteFile.md5 !== file.md5 || remoteFile.size !== file.size;
+
+    return (
+      !remoteFile ||
+      remoteFile.md5 !== file.md5 ||
+      remoteFile.size !== file.size
+    );
   });
 
-  const removed = (remoteManifest.files || [])
-    .filter((file) => !localPaths.has(file.path));
+  const removed = (remoteManifest.files || []).filter(
+    (f) => !localPaths.has(f.path)
+  );
 
   return {
     changed,
     removed,
-    unchanged: localFiles.length - changed.length,
+    unchanged: filteredLocal.length - changed.length,
   };
 }
 
+// ========================
+// DIFF REMOTE → LOCAL
+// ========================
+
 function diffForUpdate(localFiles, remoteManifest) {
-  const localFilesMap = new Map(localFiles.map((f) => [f.path, f]));
-  const remoteFiles = remoteManifest.files || [];
+  const filteredLocal = localFiles.filter((f) => !shouldIgnore(f.path));
+
+  const localFilesMap = new Map(filteredLocal.map((f) => [f.path, f]));
+
+  const filteredRemote = (remoteManifest.files || []).filter(
+    (f) => !shouldIgnore(f.path)
+  );
 
   const toDownload = [];
   const unchanged = [];
 
-  for (const remoteFile of remoteFiles) {
+  for (const remoteFile of filteredRemote) {
     const localFile = localFilesMap.get(remoteFile.path);
-    if (!localFile || localFile.md5 !== remoteFile.md5 || localFile.size !== remoteFile.size) {
+
+    if (
+      !localFile ||
+      localFile.md5 !== remoteFile.md5 ||
+      localFile.size !== remoteFile.size
+    ) {
       toDownload.push(remoteFile);
     } else {
       unchanged.push(remoteFile);
     }
   }
 
-  const remotePaths = new Set(remoteFiles.map((f) => f.path));
-  const toDelete = localFiles.filter((localFile) => {
-    return localFile.path !== "manifest.json" && !remotePaths.has(localFile.path);
+  const remotePaths = new Set(filteredRemote.map((f) => f.path));
+
+  const toDelete = filteredLocal.filter((localFile) => {
+    return (
+      localFile.path !== "manifest.json" &&
+      !remotePaths.has(localFile.path)
+    );
   });
 
   return {
@@ -79,7 +169,9 @@ function diffForUpdate(localFiles, remoteManifest) {
 
 module.exports = {
   createManifest,
+  parseManifest,
+  indexManifest,
   diffManifests,
   diffForUpdate,
-  parseManifest,
+  shouldIgnore,
 };
